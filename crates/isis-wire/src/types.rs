@@ -112,7 +112,7 @@ impl FromStr for Net {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let hex: String = s.chars().filter(|c| *c != '.').collect();
-        if hex.len() % 2 != 0 || hex.len() < 16 || hex.len() > 40 {
+        if !hex.len().is_multiple_of(2) || hex.len() < 16 || hex.len() > 40 {
             return Err(WireError::InvalidNet(format!(
                 "NET must be 8..=20 bytes in hex, got {s:?}"
             )));

@@ -11,12 +11,21 @@ use isis_core::{FibUpdate, MplsLabelAction, MplsLabelEntry, RouteEntry};
 use netlink_packet_route::address::AddressAttribute;
 use netlink_packet_route::link::{LinkAttribute, LinkFlags};
 use netlink_packet_route::route::{
-    MplsLabel, RouteAddress, RouteAttribute, RouteLwEncapType, RouteLwTunnelEncap, RouteMessage,
-    RouteMplsIpTunnel, RouteNextHop, RouteNextHopAttribute, RouteProtocol, RouteVia,
+    MplsLabel, RouteAddress, RouteAttribute, RouteLwEnCapType, RouteLwTunnelEncap, RouteMessage,
+    RouteMplsIpTunnel, RouteNextHop, RouteProtocol, RouteVia,
 };
 use rtnetlink::{Handle, RouteMessageBuilder};
 
 use crate::error::NetError;
+
+fn mpls_label(label: u32) -> MplsLabel {
+    MplsLabel {
+        label,
+        traffic_class: 0,
+        bottom_of_stack: true,
+        ttl: 0,
+    }
+}
 
 /// Linux `RTPROT_ISIS` (187) protocol identifier for routes owned by `isisd`.
 pub const RTPROT_ISIS: u8 = 187;
@@ -156,7 +165,7 @@ impl RtnetlinkFibBackend {
             Ok(()) => Ok(()),
             // The kernel also withdraws routes when a link goes down.
             Err(rtnetlink::Error::NetlinkError(err))
-                if err.code == -nix::libc::ESRCH || err.code == -nix::libc::ENOENT =>
+                if err.raw_code() == -nix::libc::ESRCH || err.raw_code() == -nix::libc::ENOENT =>
             {
                 Ok(())
             }
@@ -168,7 +177,7 @@ impl RtnetlinkFibBackend {
     }
 
     async fn resolve_if_indices(&self) -> Result<BTreeMap<String, u32>, NetError> {
-        let mut links = self.handle.link().dump().execute();
+        let mut links = self.handle.link().get().execute();
         let mut map = BTreeMap::new();
         while let Some(link) = links
             .try_next()
@@ -200,7 +209,7 @@ impl RtnetlinkFibBackend {
         let proto = RouteProtocol::Other(RTPROT_ISIS);
         let mut msg = match entry.prefix {
             IpNet::V4(v4) => {
-                let mut builder = RouteMessageBuilder::<Ipv4Addr>::new_static()
+                let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
                     .destination_prefix(v4.network(), v4.prefix_len())
                     .protocol(proto)
                     .priority(entry.metric);
@@ -224,7 +233,7 @@ impl RtnetlinkFibBackend {
                         rnh.interface_index = if_idx;
                         if let Some(IpAddr::V4(gw)) = nh.gateway {
                             rnh.attributes
-                                .push(RouteNextHopAttribute::Gateway(RouteAddress::Inet(gw)));
+                                .push(RouteAttribute::Gateway(RouteAddress::Inet(gw)));
                         }
                         hops.push(rnh);
                     }
@@ -233,7 +242,7 @@ impl RtnetlinkFibBackend {
                 builder.build()
             }
             IpNet::V6(v6) => {
-                let mut builder = RouteMessageBuilder::<Ipv6Addr>::new_static()
+                let mut builder = RouteMessageBuilder::<Ipv6Addr>::new()
                     .destination_prefix(v6.network(), v6.prefix_len())
                     .protocol(proto)
                     .priority(entry.metric);
@@ -252,10 +261,10 @@ impl RtnetlinkFibBackend {
 
         if let Some(label) = entry.mpls_push_label {
             msg.attributes
-                .push(RouteAttribute::EncapType(RouteLwEncapType::Mpls));
+                .push(RouteAttribute::EncapType(RouteLwEnCapType::Mpls));
             msg.attributes
                 .push(RouteAttribute::Encap(vec![RouteLwTunnelEncap::Mpls(
-                    RouteMplsIpTunnel::Destination(vec![MplsLabel::new(label, 0, true, 0)]),
+                    RouteMplsIpTunnel::Destination(vec![mpls_label(label)]),
                 )]));
         }
         Ok(msg)
@@ -273,8 +282,8 @@ impl RtnetlinkFibBackend {
         let if_idx = *if_map
             .get(&entry.nexthop.interface)
             .ok_or_else(|| NetError::InterfaceNotFound(entry.nexthop.interface.clone()))?;
-        let mut msg = RouteMessageBuilder::<MplsLabel>::new_static()
-            .label(MplsLabel::new(entry.in_label, 0, true, 0))
+        let mut msg = RouteMessageBuilder::<MplsLabel>::new()
+            .label(mpls_label(entry.in_label))
             .protocol(RouteProtocol::Other(RTPROT_ISIS))
             .output_interface(if_idx)
             .build();
@@ -287,9 +296,7 @@ impl RtnetlinkFibBackend {
         }
         if let MplsLabelAction::Swap(out_label) = entry.action {
             msg.attributes
-                .push(RouteAttribute::NewDestinationLabels(vec![MplsLabel::new(
-                    out_label, 0, true, 0,
-                )]));
+                .push(RouteAttribute::NewDestination(vec![mpls_label(out_label)]));
         }
         Ok(msg)
     }
@@ -309,7 +316,8 @@ impl FibBackend for RtnetlinkFibBackend {
                     let msg = Self::build_ip_route_message(entry, &if_map)?;
                     self.handle
                         .route()
-                        .replace(msg)
+                        .add(msg)
+                        .replace()
                         .execute()
                         .await
                         .map_err(|source| NetError::Rtnetlink {
@@ -333,7 +341,8 @@ impl FibBackend for RtnetlinkFibBackend {
                     let msg = Self::build_mpls_route_message(entry, &if_map)?;
                     self.handle
                         .route()
-                        .replace(msg)
+                        .add(msg)
+                        .replace()
                         .execute()
                         .await
                         .map_err(|source| NetError::Rtnetlink {
@@ -343,7 +352,7 @@ impl FibBackend for RtnetlinkFibBackend {
                 }
                 FibUpdate::RemoveMpls(label) => {
                     let msg = RouteMessageBuilder::<MplsLabel>::new()
-                        .label(MplsLabel::new(*label, 0, true, 0))
+                        .label(mpls_label(*label))
                         .protocol(RouteProtocol::Other(RTPROT_ISIS))
                         .build();
                     let _ = self.handle.route().del(msg).execute().await;
@@ -361,7 +370,7 @@ impl FibBackend for RtnetlinkFibBackend {
 /// Returns [`NetError::Rtnetlink`] on Netlink query failure.
 pub async fn discover_interfaces(handle: &Handle) -> Result<Vec<KernelInterface>, NetError> {
     let mut by_idx: BTreeMap<u32, KernelInterface> = BTreeMap::new();
-    let mut links = handle.link().dump().execute();
+    let mut links = handle.link().get().execute();
     while let Some(link) = links
         .try_next()
         .await
@@ -399,7 +408,7 @@ pub async fn discover_interfaces(handle: &Handle) -> Result<Vec<KernelInterface>
         }
     }
 
-    let mut addrs = handle.address().dump().execute();
+    let mut addrs = handle.address().get().execute();
     while let Some(addr) = addrs
         .try_next()
         .await
